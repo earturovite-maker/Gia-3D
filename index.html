@@ -1,0 +1,902 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>7 Muñequitos 3D - Peluche Interactivo</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      min-height: 100vh;
+      min-height: 100dvh;
+      background: radial-gradient(circle at 50% 42%, #dcd6eb 0%, #7b7299 100%);
+      font-family: system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+      user-select: none;
+      -webkit-user-select: none;
+      transition: background 0.55s ease;
+    }
+    #toy-canvas {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      height: 100dvh;
+      display: block;
+      cursor: grab;
+      touch-action: none; /* Permite acariciar con el dedo sin mover la pantalla */
+    }
+    #toy-canvas:active { cursor: grabbing; }
+    .ui-bar {
+      position: fixed; bottom: max(18px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%);
+      display: flex; align-items: center; gap: 10px;
+      background: rgba(255, 252, 248, 0.88); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+      padding: 8px 14px; border-radius: 999px;
+      box-shadow: 0 10px 30px rgba(25, 20, 35, 0.24);
+      font-size: 0.85rem; color: #3d332c; z-index: 10; white-space: nowrap;
+    }
+    .nav-arrow {
+      border: none; background: #efe4d9; color: #3a3029;
+      width: 36px; height: 36px; border-radius: 50%; font-weight: bold;
+      cursor: pointer; display: grid; place-items: center; transition: 0.15s;
+    }
+    .nav-arrow:hover { background: #dfd0c0; transform: scale(1.08); }
+    .char-info { display: flex; align-items: center; gap: 8px; min-width: 210px; justify-content: center; }
+    .char-name { font-weight: 800; font-size: 0.94rem; color: #241e1a; }
+    .char-count { font-size: 0.75rem; opacity: 0.65; font-weight: 700; }
+    .mood-badge {
+      background: #efe4d9; color: #5a4738; padding: 4px 10px; border-radius: 999px;
+      font-weight: 700; font-size: 0.76rem; min-width: 104px; text-align: center;
+    }
+    .divider { width: 1px; height: 22px; background: rgba(70, 59, 51, 0.18); }
+    .btn {
+      border: none; background: #2b241f; color: #fff; padding: 7px 13px;
+      border-radius: 999px; font-size: 0.8rem; font-weight: 600; cursor: pointer; transition: 0.15s;
+    }
+    .btn:hover { background: #463b33; transform: scale(1.04); }
+    .btn.active { background: #eab308; color: #1f1a17; }
+    @media (max-width: 680px) {
+      .ui-bar { gap: 6px; padding: 7px 10px; max-width: 95vw; }
+      .char-info { min-width: auto; }
+      .mood-badge { display: none; }
+      .btn { padding: 7px 10px; font-size: 0.76rem; }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="toy-canvas"></canvas>
+  <div class="ui-bar">
+    <button id="prev-char" class="nav-arrow" title="Anterior (←)">◀</button>
+    <div class="char-info">
+      <span id="char-count" class="char-count">1/7</span>
+      <span id="char-name" class="char-name">Conito</span>
+      <span id="mood-label" class="mood-badge">Curioso</span>
+    </div>
+    <button id="next-char" class="nav-arrow" title="Siguiente (→)">▶</button>
+    <div class="divider"></div>
+    <button id="sound-toggle" class="btn active">🔊 Sonido: ON</button>
+    <button id="mesh-toggle" class="btn">Malla 3D</button>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r134/three.min.js"></script>
+  <script>
+    // =====================================================
+    // 1. MOTOR DE 10 SONIDOS ÚNICOS POR PERSONAJE (SONIDO ON)
+    // =====================================================
+    class SoundBankEngine {
+      constructor() {
+        this.ctx = null;
+        this.noiseBuf = null;
+        this.enabled = true; // Activado por defecto
+        this.last = {};
+        this.idx = {};
+      }
+
+      unlock() {
+        if (!this.enabled) return;
+        if (!this.ctx) {
+          const AC = window.AudioContext || window.webkitAudioContext;
+          if (!AC) return;
+          this.ctx = new AC();
+          this.noiseBuf = this.ctx.createBuffer(1, this.ctx.sampleRate, this.ctx.sampleRate);
+          const data = this.noiseBuf.getChannelData(0);
+          for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+        }
+        if (this.ctx.state === 'suspended') {
+          this.ctx.resume().catch(() => {});
+        }
+      }
+
+      ready(key, ms) {
+        if (!this.enabled) return false;
+        if (!this.ctx || this.ctx.state !== 'running') {
+          this.unlock();
+          if (!this.ctx || this.ctx.state !== 'running') return false;
+        }
+        const now = performance.now();
+        if (this.last[key] && now - this.last[key] < ms) return false;
+        this.last[key] = now; return true;
+      }
+
+      s(type, f1, f2, dur, flt = 3200, vol = 0.09, delay = 0) {
+        const t = this.ctx.currentTime + delay;
+        const o = this.ctx.createOscillator(), f = this.ctx.createBiquadFilter(), g = this.ctx.createGain();
+        o.type = type; o.frequency.setValueAtTime(Math.max(35, f1), t);
+        o.frequency.exponentialRampToValueAtTime(Math.max(35, f2), t + dur * 0.88);
+        f.type = 'lowpass'; f.frequency.value = flt;
+        g.gain.setValueAtTime(0.001, t); g.gain.linearRampToValueAtTime(vol, t + 0.015);
+        g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+        o.connect(f).connect(g).connect(this.ctx.destination);
+        o.start(t); o.stop(t + dur + 0.02);
+      }
+
+      m(type, notes, dur = 0.09, gap = 0.08, flt = 3200, vol = 0.085) {
+        notes.forEach((n, i) => this.s(type, n[0], n[1] || n[0], dur, flt, vol, i * gap));
+      }
+
+      v(type, f1, f2, dur, lfoHz, depth, flt = 2200, vol = 0.09) {
+        const t = this.ctx.currentTime;
+        const o = this.ctx.createOscillator(), l = this.ctx.createOscillator(), lg = this.ctx.createGain();
+        const f = this.ctx.createBiquadFilter(), g = this.ctx.createGain();
+        o.type = type; o.frequency.setValueAtTime(f1, t); o.frequency.exponentialRampToValueAtTime(f2, t + dur * 0.85);
+        l.frequency.value = lfoHz; lg.gain.value = depth; l.connect(lg).connect(o.frequency);
+        f.type = 'lowpass'; f.frequency.value = flt;
+        g.gain.setValueAtTime(0.001, t); g.gain.linearRampToValueAtTime(vol, t + 0.03);
+        g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+        o.connect(f).connect(g).connect(this.ctx.destination);
+        o.start(t); l.start(t); o.stop(t + dur + 0.02); l.stop(t + dur + 0.02);
+      }
+
+      fm(carF, carEnd, modF, depth, dur, vol = 0.09, delay = 0) {
+        const t = this.ctx.currentTime + delay;
+        const c = this.ctx.createOscillator(), m = this.ctx.createOscillator(), mg = this.ctx.createGain(), g = this.ctx.createGain();
+        c.frequency.setValueAtTime(carF, t); c.frequency.exponentialRampToValueAtTime(Math.max(40, carEnd), t + dur);
+        m.frequency.value = modF; mg.gain.value = depth; m.connect(mg).connect(c.frequency);
+        g.gain.setValueAtTime(0.001, t); g.gain.linearRampToValueAtTime(vol, t + 0.015);
+        g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+        c.connect(g).connect(this.ctx.destination);
+        c.start(t); m.start(t); c.stop(t + dur + 0.02); m.stop(t + dur + 0.02);
+      }
+
+      n(dur, fltHz, q = 2, vol = 0.08, delay = 0) {
+        const t = this.ctx.currentTime + delay;
+        const src = this.ctx.createBufferSource(), f = this.ctx.createBiquadFilter(), g = this.ctx.createGain();
+        src.buffer = this.noiseBuf; f.type = 'bandpass'; f.frequency.value = fltHz; f.Q.value = q;
+        g.gain.setValueAtTime(0.001, t); g.gain.linearRampToValueAtTime(vol, t + 0.015);
+        g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+        src.connect(f).connect(g).connect(this.ctx.destination);
+        src.start(t); src.stop(t + dur + 0.02);
+      }
+
+      trigger(charId, action) {
+        const cooldown = action === 'click' ? 160 : action === 'pet' ? 720 : 480;
+        if (!this.ready(charId + '_' + action, cooldown)) return;
+        const zoneMap = { pet: [0, 1], belly: [2, 3], foot: [4, 5], eyes: [6, 7], arm: [8], click: [9, 0, 2, 4, 6, 8] };
+        const pool = zoneMap[action] || [0];
+        const k = charId + '_' + action;
+        const step = (this.idx[k] = ((this.idx[k] ?? -1) + 1) % pool.length);
+        this.banks[charId][pool[step]]();
+      }
+
+      get banks() {
+        return {
+          conito: [
+            () => this.v('triangle', 175, 225, 0.45, 22, 24, 900),
+            () => this.m('sine', [[380, 480], [480, 390]], 0.14, 0.13),
+            () => this.m('sine', [[420, 560], [520, 680], [600, 820]], 0.09, 0.08),
+            () => this.v('sine', 330, 590, 0.28, 28, 55),
+            () => this.v('sine', 540, 880, 0.24, 34, 48),
+            () => { this.s('triangle', 580, 920, 0.1); this.s('triangle', 680, 480, 0.12, 2500, 0.09, 0.1); },
+            () => this.s('sine', 820, 440, 0.12),
+            () => this.s('triangle', 450, 260, 0.14, 1500),
+            () => this.m('triangle', [[440, 520], [520, 660], [660, 880]], 0.1, 0.08),
+            () => this.fm(360, 790, 20, 95, 0.24)
+          ],
+          bigotes: [
+            () => { this.n(0.06, 2600, 3, 0.09); this.n(0.06, 3100, 3, 0.09, 0.09); },
+            () => this.m('sine', [[1150, 1480], [1280, 1650]], 0.07, 0.08),
+            () => this.m('sine', [[980, 1220], [1120, 1420], [1260, 1680], [1400, 1850]], 0.055, 0.055),
+            () => { for (let i = 0; i < 4; i++) this.n(0.035, 1900, 6, 0.08, i * 0.065); },
+            () => this.v('sine', 1100, 1750, 0.22, 42, 90),
+            () => this.m('triangle', [[1200, 1600], [1350, 1850]], 0.06, 0.07),
+            () => this.s('sine', 1650, 880, 0.10),
+            () => { this.n(0.05, 3800, 2, 0.10); this.s('sine', 1400, 750, 0.09, 4000, 0.07, 0.03); },
+            () => this.m('sine', [[920, 1180], [1180, 1480]], 0.09, 0.09),
+            () => this.s('triangle', 950, 1900, 0.11)
+          ],
+          triclops: [
+            () => this.v('sine', 340, 580, 0.45, 9, 85),
+            () => this.fm(420, 640, 120, 140, 0.30),
+            () => this.m('sine', [[480, 220], [660, 310], [840, 420]], 0.09, 0.08),
+            () => this.fm(300, 880, 45, 220, 0.28),
+            () => this.m('square', [[390, 390], [520, 520], [780, 780], [520, 520]], 0.05, 0.065, 1600, 0.045),
+            () => this.v('triangle', 460, 920, 0.26, 25, 130),
+            () => this.fm(720, 320, 90, 180, 0.18),
+            () => this.s('sine', 960, 240, 0.16),
+            () => this.m('sine', [[440, 660], [660, 880], [880, 1180]], 0.09, 0.07),
+            () => { this.fm(260, 950, 75, 260, 0.16); this.fm(950, 260, 75, 200, 0.16, 0.08, 0.12); }
+          ],
+          sombra: [
+            () => this.v('triangle', 148, 178, 0.65, 27, 20, 560, 0.11),
+            () => { this.s('triangle', 490, 760, 0.18, 2100); this.s('sine', 760, 430, 0.28, 1800, 0.09, 0.15); },
+            () => this.v('sine', 420, 540, 0.24, 24, 34),
+            () => { this.s('sine', 540, 720, 0.10); this.s('sine', 620, 840, 0.12, 2400, 0.09, 0.11); },
+            () => this.s('triangle', 680, 940, 0.18, 2400),
+            () => this.v('triangle', 520, 690, 0.22, 32, 42),
+            () => this.n(0.18, 2200, 1.4, 0.11),
+            () => this.s('sine', 790, 480, 0.13),
+            () => this.s('triangle', 420, 650, 0.15, 1900),
+            () => { this.s('sawtooth', 620, 420, 0.12, 1600, 0.06); this.n(0.08, 2400, 2, 0.07, 0.04); }
+          ],
+          denton: [
+            () => this.v('sawtooth', 92, 128, 0.50, 19, 16, 420, 0.085),
+            () => this.s('sawtooth', 180, 95, 0.32, 520, 0.08),
+            () => this.m('sawtooth', [[140, 120], [165, 140], [130, 100]], 0.10, 0.10, 620, 0.075),
+            () => { for (let i = 0; i < 5; i++) this.n(0.03, 1300, 4, 0.10, i * 0.055); },
+            () => this.v('sawtooth', 160, 280, 0.28, 28, 35, 850, 0.08),
+            () => { this.s('square', 220, 140, 0.09, 800, 0.06); this.n(0.05, 1100, 3, 0.09, 0.02); },
+            () => this.s('sawtooth', 260, 110, 0.16, 700, 0.08),
+            () => this.s('square', 190, 90, 0.12, 650, 0.06),
+            () => this.m('sawtooth', [[150, 190], [190, 240]], 0.14, 0.13, 720, 0.08),
+            () => { this.s('sawtooth', 130, 290, 0.12, 950, 0.08); this.n(0.06, 1500, 3, 0.1, 0.08); }
+          ],
+          sonrisas: [
+            () => this.m('sine', [[523, 523], [659, 659], [784, 784], [1046, 1046]], 0.11, 0.075),
+            () => { this.s('sawtooth', 390, 410, 0.12, 1400, 0.06); this.s('sawtooth', 430, 380, 0.16, 1400, 0.06, 0.13); },
+            () => this.m('triangle', [[620, 740], [740, 880], [680, 820], [880, 1080]], 0.08, 0.075),
+            () => this.fm(880, 880, 310, 240, 0.22, 0.07),
+            () => { this.s('sine', 450, 1250, 0.15); this.s('sine', 1250, 420, 0.16, 3200, 0.09, 0.14); },
+            () => this.m('sine', [[784, 784], [987, 987], [1174, 1174]], 0.09, 0.07),
+            () => this.s('sine', 920, 1380, 0.11),
+            () => this.s('triangle', 660, 440, 0.11),
+            () => this.m('sine', [[587, 587], [880, 1046]], 0.12, 0.10),
+            () => { this.s('sawtooth', 340, 420, 0.10, 1600, 0.065); this.s('sine', 520, 1120, 0.18, 3200, 0.09, 0.09); }
+          ],
+          ciervo: [
+            () => { this.fm(523, 523, 785, 90, 0.35, 0.075); this.fm(659, 659, 988, 90, 0.35, 0.065, 0.12); },
+            () => this.v('sine', 330, 392, 0.38, 6, 12, 1200, 0.08),
+            () => this.m('sine', [[440, 440], [554, 554], [659, 659], [880, 880]], 0.13, 0.08, 1600, 0.07),
+            () => { this.n(0.26, 950, 1.8, 0.07); this.s('sine', 290, 360, 0.25, 1000, 0.06); },
+            () => { this.s('sine', 620, 580, 0.04, 1200, 0.11); this.s('sine', 780, 740, 0.04, 1400, 0.10, 0.09); },
+            () => this.fm(740, 740, 1110, 110, 0.26, 0.07),
+            () => this.s('sine', 587, 440, 0.16, 1400, 0.075),
+            () => this.n(0.12, 1400, 3, 0.07),
+            () => { this.s('sine', 494, 659, 0.18, 1500, 0.08); this.s('sine', 659, 659, 0.22, 1500, 0.04, 0.16); },
+            () => { this.s('sine', 840, 790, 0.05, 1600, 0.11); this.fm(587, 587, 880, 120, 0.30, 0.075, 0.05); }
+          ]
+        };
+      }
+    }
+
+    const sound = new SoundBankEngine();
+    // Intento silencioso inicial + desbloqueo automático en el primer toque/clic en iPhone o PC
+    sound.unlock();
+    ['touchstart', 'touchend', 'pointerdown', 'click'].forEach((ev) => {
+      window.addEventListener(ev, () => sound.unlock(), { passive: true });
+    });
+
+    const soundBtn = document.getElementById('sound-toggle');
+    soundBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      sound.enabled = !sound.enabled;
+      if (sound.enabled) sound.unlock();
+      soundBtn.textContent = sound.enabled ? '🔊 Sonido: ON' : '🔇 Sonido: OFF';
+      soundBtn.classList.toggle('active', sound.enabled);
+      if (sound.enabled) sound.trigger(getActive().cfg.id, 'arm');
+    });
+
+    // =====================================================
+    // 2. ESCENA, LUCES Y CÁMARA ADAPTABLE A IPHONE
+    // =====================================================
+    const canvas = document.getElementById('toy-canvas');
+    const moodLabel = document.getElementById('mood-label');
+    const charNameLabel = document.getElementById('char-name');
+    const charCountLabel = document.getElementById('char-count');
+    const scene = new THREE.Scene();
+
+    const camera = new THREE.PerspectiveCamera(37, window.innerWidth / window.innerHeight, 0.1, 100);
+    function updateCameraViewport() {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      // En vertical (iPhone) alejamos la cámara un poco para que no se corten orejas ni cuernos
+      camera.position.set(0, 0.12, camera.aspect < 1 ? 14.4 / Math.max(0.62, camera.aspect * 1.15) : 14.4);
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2.5));
+    renderer.outputEncoding = THREE.sRGBEncoding;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.04;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    updateCameraViewport();
+
+    scene.add(new THREE.AmbientLight(0xfff5e6, 0.48));
+    scene.add(new THREE.HemisphereLight(0xfffaf0, 0xa18876, 0.55));
+    const keyLight = new THREE.DirectionalLight(0xfff7e6, 1.1);
+    keyLight.position.set(4.5, 8.5, 7.5);
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.set(2048, 2048);
+    keyLight.shadow.camera.left = -5; keyLight.shadow.camera.right = 5;
+    keyLight.shadow.camera.top = 6; keyLight.shadow.camera.bottom = -5;
+    keyLight.shadow.bias = -0.0004;
+    scene.add(keyLight);
+    const rimLight = new THREE.DirectionalLight(0xffe6c7, 0.62);
+    rimLight.position.set(-6, 4, -5);
+    scene.add(rimLight);
+
+    const shadowFloor = new THREE.Mesh(
+      new THREE.PlaneGeometry(25, 25),
+      new THREE.ShadowMaterial({ opacity: 0.25 })
+    );
+    shadowFloor.rotation.x = -Math.PI / 2;
+    shadowFloor.position.y = -4.08;
+    shadowFloor.receiveShadow = true;
+    scene.add(shadowFloor);
+
+    // =====================================================
+    // 3. TEXTURAS COMPARTIDAS (PELUCHE Y OJOS)
+    // =====================================================
+    function makeTex(sz, drawFn, repeat = 1, srgb = true) {
+      const c = document.createElement('canvas'); c.width = sz; c.height = sz;
+      drawFn(c.getContext('2d'), sz);
+      const t = new THREE.CanvasTexture(c);
+      if (srgb) t.encoding = THREE.sRGBEncoding;
+      if (repeat > 1) { t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(repeat, repeat); }
+      return t;
+    }
+
+    const plushMap = makeTex(1024, (ctx, sz) => {
+      ctx.fillStyle = '#efefef'; ctx.fillRect(0, 0, sz, sz);
+      for (let i = 0; i < 12000; i++) {
+        const x = Math.random() * sz, y = Math.random() * sz, a = -0.6 + (Math.random() - 0.5) * 0.5, l = 7 + Math.random() * 14;
+        ctx.strokeStyle = Math.random() > 0.48 ? 'rgba(255,255,255,0.28)' : 'rgba(170,170,170,0.22)';
+        ctx.lineWidth = 1.3; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + Math.cos(a) * l, y + Math.sin(a) * l); ctx.stroke();
+      }
+    }, 3, true);
+
+    const plushBump = makeTex(1024, (ctx, sz) => {
+      ctx.fillStyle = '#686868'; ctx.fillRect(0, 0, sz, sz);
+      for (let i = 0; i < 12000; i++) {
+        const x = Math.random() * sz, y = Math.random() * sz, a = -0.6 + (Math.random() - 0.5) * 0.5, l = 7 + Math.random() * 14;
+        const b = Math.random() > 0.48 ? 220 : 60;
+        ctx.strokeStyle = `rgba(${b},${b},${b},0.35)`; ctx.lineWidth = 1.4;
+        ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + Math.cos(a) * l, y + Math.sin(a) * l); ctx.stroke();
+      }
+    }, 3, false);
+
+    const furMap = makeTex(512, (ctx, sz) => {
+      ctx.fillStyle = '#000'; ctx.fillRect(0, 0, sz, sz);
+      for (let i = 0; i < 22000; i++) {
+        const h = Math.floor(45 + Math.random() * 210);
+        ctx.fillStyle = `rgb(${h},${h},${h})`;
+        ctx.beginPath(); ctx.arc(Math.random() * sz, Math.random() * sz, 0.8 + Math.random() * 2.0, 0, Math.PI * 2); ctx.fill();
+      }
+    }, 1, false);
+    furMap.wrapS = furMap.wrapT = THREE.RepeatWrapping;
+
+    function makeRadialSclera(c1, c2) {
+      return makeTex(512, (ctx) => {
+        const g = ctx.createRadialGradient(256, 256, 70, 256, 256, 256);
+        g.addColorStop(0, c1); g.addColorStop(0.75, c1); g.addColorStop(1, c2);
+        ctx.fillStyle = g; ctx.fillRect(0, 0, 512, 512);
+      });
+    }
+
+    function makeSpiralPupil(bg, line, core) {
+      return makeTex(512, (ctx) => {
+        ctx.fillStyle = bg; ctx.fillRect(0, 0, 512, 512);
+        ctx.strokeStyle = line; ctx.lineWidth = 10; ctx.beginPath();
+        for (let a = 0; a < Math.PI * 10; a += 0.15) {
+          const r = a * 7.2, x = 256 + Math.cos(a) * r, y = 256 + Math.sin(a) * r;
+          if (a === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        }
+        ctx.stroke(); ctx.fillStyle = core; ctx.beginPath(); ctx.arc(256, 256, 52, 0, Math.PI * 2); ctx.fill();
+      });
+    }
+
+    const scleraWhiteMat = new THREE.MeshPhysicalMaterial({ map: makeRadialSclera('#fffdf9', '#dfd2c3'), roughness: 0.16, clearcoat: 1.0, clearcoatRoughness: 0.05 });
+    const scleraYellowMat = new THREE.MeshPhysicalMaterial({ map: makeRadialSclera('#f8da54', '#c99b18'), roughness: 0.15, clearcoat: 1.0, clearcoatRoughness: 0.04 });
+    const pupilDarkMat = new THREE.MeshPhysicalMaterial({ map: makeSpiralPupil('#161412', 'rgba(70,62,55,0.4)', '#070606'), roughness: 0.12, clearcoat: 1.0 });
+    const pupilOrangeMat = new THREE.MeshPhysicalMaterial({ map: makeSpiralPupil('#fce8d2', '#d95326', '#6b2410'), roughness: 0.14, clearcoat: 1.0 });
+    const pupilSpiralMat = new THREE.MeshPhysicalMaterial({ map: makeSpiralPupil('#f5f2eb', '#22201e', '#11100f'), roughness: 0.14, clearcoat: 1.0 });
+
+    const darkMat = new THREE.MeshStandardMaterial({ color: 0x201c19, roughness: 0.7 });
+    const whiteTeethMat = new THREE.MeshStandardMaterial({ color: 0xfaf7f0, roughness: 0.45 });
+    const antlerMat = new THREE.MeshStandardMaterial({ color: 0xd6d2cc, roughness: 0.78 });
+    const noseCatMat = new THREE.MeshStandardMaterial({ color: 0x5c504b, roughness: 0.55 });
+    const pointsMat = new THREE.PointsMaterial({ color: 0x2563eb, size: 0.055, transparent: true, opacity: 0.85 });
+
+    const FUR_LAYERS = 4;
+    const furTime = { value: 0 };
+
+    function createFurMatSet(hexColor, idPrefix) {
+      const col = new THREE.Color(hexColor);
+      const baseMat = new THREE.MeshStandardMaterial({
+        map: plushMap, bumpMap: plushBump, bumpScale: 0.04,
+        color: col.clone().multiplyScalar(0.94), roughness: 0.9
+      });
+      const shells = [];
+      for (let i = 1; i <= FUR_LAYERS; i++) {
+        const ratio = i / FUR_LAYERS;
+        const m = new THREE.MeshStandardMaterial({ map: plushMap, color: col, roughness: 0.85, side: THREE.FrontSide });
+        const offset = ratio * 0.09, thresh = 0.14 + ratio * 0.72;
+        m.customProgramCacheKey = () => `${idPrefix}_f_${i}`;
+        m.onBeforeCompile = (sh) => {
+          sh.uniforms.uOff = { value: offset }; sh.uniforms.uTh = { value: thresh };
+          sh.uniforms.uLay = { value: ratio }; sh.uniforms.uFur = { value: furMap }; sh.uniforms.uTime = furTime;
+          sh.vertexShader = `uniform float uOff;\nuniform float uTime;\n` + sh.vertexShader;
+          sh.vertexShader = sh.vertexShader.replace('#include <begin_vertex>',
+            `#include <begin_vertex>
+            transformed += objectNormal * uOff; transformed.y -= uOff * 0.22;
+            transformed.x += sin(uTime * 2.6 + position.y * 2.8) * uOff * 0.12;`);
+          sh.fragmentShader = `uniform sampler2D uFur;\nuniform float uTh;\nuniform float uLay;\n` + sh.fragmentShader;
+          sh.fragmentShader = sh.fragmentShader.replace('#include <alphatest_fragment>',
+            `#include <alphatest_fragment>
+            if (texture2D(uFur, vUv * 6.5).r < uTh) discard;
+            diffuseColor.rgb *= mix(0.74, 1.12, uLay);`);
+          sh.fragmentShader = sh.fragmentShader.replace('#include <tonemapping_fragment>',
+            `float vel = pow(1.0 - clamp(dot(normal, normalize(vViewPosition)), 0.0, 1.0), 2.0);
+            gl_FragColor.rgb += vec3(1.0, 0.96, 0.9) * vel * 0.24 * uLay;
+            #include <tonemapping_fragment>`);
+        };
+        shells.push(m);
+      }
+      return { baseMat, shells };
+    }
+
+    // =====================================================
+    // 4. FÁBRICA PARA LOS 7 PERSONAJES
+    // =====================================================
+    function buildCharacter(cfg) {
+      const { baseMat, shells } = createFurMatSet(cfg.color, cfg.id);
+      const root = new THREE.Group(); root.position.y = -0.32; scene.add(root);
+
+      const deformParts = [], geoPoints = [], interactMeshes = [], furMeshes = [];
+      function addFur(parent, geo, count = FUR_LAYERS) {
+        for (let i = 0; i < count; i++) {
+          const m = new THREE.Mesh(geo, shells[i]); m.raycast = () => {}; parent.add(m); furMeshes.push(m);
+        }
+      }
+      function regDeform(geo, str = 1.0, isCone = false) {
+        const pos = geo.attributes.position;
+        deformParts.push({ pos, base: new Float32Array(pos.array), str, isCone });
+        const pts = new THREE.Points(geo, pointsMat); pts.visible = false; geoPoints.push(pts); return pts;
+      }
+
+      const bodyGroup = new THREE.Group(); bodyGroup.position.y = -1.45; root.add(bodyGroup);
+      const torsoGeo = new THREE.SphereGeometry(0.86, 48, 36);
+      torsoGeo.scale(cfg.slim ? 0.74 : 0.86, 1.32, cfg.slim ? 0.72 : 0.84);
+      const tP = torsoGeo.attributes.position;
+      for (let i = 0; i < tP.count; i++) {
+        const tp = 1.0 - 0.16 * (tP.getY(i) / 1.15);
+        tP.setX(i, tP.getX(i) * tp); tP.setZ(i, tP.getZ(i) * tp);
+      }
+      torsoGeo.computeVertexNormals();
+      const torsoM = new THREE.Mesh(torsoGeo, baseMat);
+      torsoM.castShadow = true; torsoM.receiveShadow = true; torsoM.userData.zone = 'belly';
+      interactMeshes.push(torsoM); bodyGroup.add(torsoM); addFur(bodyGroup, torsoGeo);
+      bodyGroup.add(regDeform(torsoGeo, 0.7));
+
+      let tailGroup = null;
+      if (cfg.hasTail) {
+        tailGroup = new THREE.Group(); tailGroup.position.set(0, -0.75, -0.45);
+        const curve = new THREE.CatmullRomCurve3([
+          new THREE.Vector3(0, 0, 0), new THREE.Vector3(0.75, -0.25, -0.15),
+          new THREE.Vector3(1.35, -0.05, 0.05), new THREE.Vector3(1.55, 0.32, 0.1)
+        ]);
+        const tGeo = new THREE.TubeGeometry(curve, 22, 0.13, 12, false);
+        const tM = new THREE.Mesh(tGeo, baseMat); tM.castShadow = true;
+        tailGroup.add(tM); addFur(tailGroup, tGeo, 3);
+        const tip = new THREE.Mesh(new THREE.SphereGeometry(0.21, 18, 16), baseMat);
+        tip.scale.set(1.2, 0.95, 0.95); tip.position.set(1.58, 0.35, 0.1);
+        tailGroup.add(tip); bodyGroup.add(tailGroup);
+      }
+
+      function makeArm(side, zone) {
+        const p = new THREE.Group(); p.position.set(side * (cfg.slim ? 0.48 : 0.56), 0.52, 0); p.rotation.z = side * 0.42;
+        const aGeo = new THREE.CylinderGeometry(cfg.slim ? 0.085 : 0.105, cfg.slim ? 0.09 : 0.11, 1.28, 18, 8);
+        aGeo.translate(0, -0.64, 0);
+        const aM = new THREE.Mesh(aGeo, baseMat); aM.castShadow = true; aM.userData.zone = zone;
+        interactMeshes.push(aM); p.add(aM); addFur(p, aGeo, 3);
+        const hG = new THREE.Group(); hG.position.set(0, -1.28, 0);
+        const hGeo = new THREE.SphereGeometry(cfg.pawHands ? 0.16 : 0.21, 20, 16);
+        const hM = new THREE.Mesh(hGeo, baseMat); hM.castShadow = true; hM.userData.zone = zone;
+        interactMeshes.push(hM); hG.add(hM); addFur(hG, hGeo, 3);
+        if (cfg.pawHands) {
+          [-0.10, 0, 0.10].forEach((fx, idx) => {
+            const f = new THREE.Mesh(new THREE.SphereGeometry(0.07, 12, 10), baseMat);
+            f.scale.set(0.85, 1.4, 0.85); f.position.set(fx, -0.14 - (idx === 1 ? 0.03 : 0), 0.04); hG.add(f);
+          });
+        }
+        p.add(hG); return p;
+      }
+      const leftArm = makeArm(-1, 'leftArm'), rightArm = makeArm(1, 'rightArm');
+      bodyGroup.add(leftArm, rightArm);
+
+      function makeLeg(side, zone) {
+        const lG = new THREE.Group(); lG.position.set(side * 0.35, -0.95, 0);
+        const lGeo = new THREE.CylinderGeometry(cfg.slim ? 0.095 : 0.12, cfg.slim ? 0.10 : 0.13, 1.18, 18, 8);
+        lGeo.translate(0, -0.59, 0);
+        const lM = new THREE.Mesh(lGeo, baseMat); lM.castShadow = true; lM.userData.zone = zone;
+        interactMeshes.push(lM); lG.add(lM); addFur(lG, lGeo, 3);
+        const fG = new THREE.Group(); fG.position.set(side * 0.03, -1.18, 0.15);
+        const fGeo = new THREE.SphereGeometry(0.31, 24, 18); fGeo.scale(0.95, 0.56, 1.38);
+        const fM = new THREE.Mesh(fGeo, baseMat); fM.castShadow = true; fM.userData.zone = zone;
+        interactMeshes.push(fM); fG.add(fM); addFur(fG, fGeo, 3);
+        lG.add(fG); return lG;
+      }
+      const leftLeg = makeLeg(-1, 'leftFoot'), rightLeg = makeLeg(1, 'rightFoot');
+      bodyGroup.add(leftLeg, rightLeg);
+
+      const headGroup = new THREE.Group(); headGroup.position.y = 0.96; root.add(headGroup);
+      const headGeo = new THREE.SphereGeometry(1.76, 72, 54);
+      headGeo.scale(cfg.headW || 1.16, cfg.headH || 0.90, 0.90);
+      const headM = new THREE.Mesh(headGeo, baseMat);
+      headM.castShadow = true; headM.receiveShadow = true; headM.userData.zone = 'face';
+      interactMeshes.push(headM); headGroup.add(headM); addFur(headGroup, headGeo);
+      headGroup.add(regDeform(headGeo, 1.0));
+
+      if (cfg.ears === 'cone') {
+        const cGeo = new THREE.ConeGeometry(1.10, 2.70, 56, 28);
+        const cC = new THREE.Group(); cC.position.y = 2.48; headGroup.add(cC);
+        const cM = new THREE.Mesh(cGeo, baseMat); cM.castShadow = true; cM.userData.zone = 'hat';
+        interactMeshes.push(cM); cC.add(cM); addFur(cC, cGeo); cC.add(regDeform(cGeo, 1.2, true));
+      } else if (cfg.ears === 'roundTall') {
+        [-1, 1].forEach((side) => {
+          const eG = new THREE.Group(); eG.position.set(side * 1.02, 1.72, 0.05); eG.rotation.z = side * -0.18;
+          const eGeo = new THREE.SphereGeometry(0.55, 28, 22); eGeo.scale(0.76, 1.92, 0.42);
+          const eM = new THREE.Mesh(eGeo, baseMat); eM.castShadow = true; eM.userData.zone = 'hat';
+          interactMeshes.push(eM); eG.add(eM); addFur(eG, eGeo, 3); headGroup.add(eG);
+        });
+      } else if (cfg.ears === 'catPointy') {
+        [-1, 1].forEach((side) => {
+          const eG = new THREE.Group(); eG.position.set(side * 1.14, 1.44, 0.05); eG.rotation.z = side * -0.52;
+          const eGeo = new THREE.ConeGeometry(0.64, 1.50, 32, 14);
+          const eM = new THREE.Mesh(eGeo, baseMat); eM.castShadow = true; eM.userData.zone = 'hat';
+          interactMeshes.push(eM); eG.add(eM); addFur(eG, eGeo, 3); headGroup.add(eG);
+        });
+      } else if (cfg.ears === 'asymHorns') {
+        const e1G = new THREE.Group(); e1G.position.set(-1.05, 1.78, 0.05); e1G.rotation.z = 0.28;
+        const e1Geo = new THREE.ConeGeometry(0.56, 2.05, 28, 12);
+        const e1M = new THREE.Mesh(e1Geo, baseMat); e1M.castShadow = true; e1M.userData.zone = 'hat';
+        interactMeshes.push(e1M); e1G.add(e1M); addFur(e1G, e1Geo, 3); headGroup.add(e1G);
+        const e2G = new THREE.Group(); e2G.position.set(1.22, 1.55, 0.05); e2G.rotation.z = -0.68;
+        const e2Geo = new THREE.ConeGeometry(0.54, 1.72, 28, 12);
+        const e2M = new THREE.Mesh(e2Geo, baseMat); e2M.castShadow = true; e2M.userData.zone = 'hat';
+        interactMeshes.push(e2M); e2G.add(e2M); addFur(e2G, e2Geo, 3); headGroup.add(e2G);
+      } else if (cfg.ears === 'antlers') {
+        [-1, 1].forEach((side) => {
+          const aG = new THREE.Group(); aG.position.set(side * 0.92, 1.38, 0); aG.rotation.z = side * -0.35;
+          const addB = (r, h, x, y, rz) => {
+            const b = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.7, r, h, 12), antlerMat);
+            b.position.set(x, y, 0); b.rotation.z = rz; b.castShadow = true; b.userData.zone = 'hat';
+            interactMeshes.push(b); aG.add(b);
+          };
+          addB(0.11, 1.45, 0, 0.7, 0); addB(0.08, 0.72, side * -0.25, 0.92, side * 0.65);
+          addB(0.075, 0.68, side * 0.22, 1.15, side * -0.52); addB(0.065, 0.55, side * -0.18, 1.35, side * 0.42);
+          headGroup.add(aG);
+        });
+      }
+
+      if (cfg.cheekTufts) {
+        [-1, 1].forEach((side) => {
+          const t1 = new THREE.Mesh(new THREE.ConeGeometry(0.26, 0.68, 16), baseMat);
+          t1.position.set(side * 1.98, -0.22, 0.1); t1.rotation.z = side * -1.42; headGroup.add(t1);
+          const t2 = new THREE.Mesh(new THREE.ConeGeometry(0.20, 0.55, 16), baseMat);
+          t2.position.set(side * 1.88, -0.45, 0.1); t2.rotation.z = side * -1.72; headGroup.add(t2);
+        });
+      }
+      if (cfg.whiskers) {
+        [-1, 1].forEach((side) => {
+          for (let w = -1; w <= 1; w++) {
+            const wh = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.007, 0.85, 8), darkMat);
+            wh.position.set(side * 1.15, -0.46 + w * 0.11, 1.32);
+            wh.rotation.z = Math.PI / 2 + side * w * 0.14; wh.rotation.y = side * -0.32; headGroup.add(wh);
+          }
+        });
+      }
+
+      const eyeContainers = [], pupils = [];
+      function addEye(x, y, z, ry, rx, rY, scleraM, pupilM, pScale, isDot = false) {
+        const ec = new THREE.Group(); ec.position.set(x, y, z); ec.rotation.y = ry;
+        if (isDot) {
+          const dot = new THREE.Mesh(new THREE.SphereGeometry(0.105, 18, 16), darkMat);
+          dot.userData.zone = 'eyes'; interactMeshes.push(dot); ec.add(dot);
+          eyeContainers.push({ group: ec, side: Math.sign(x) || 1 }); pupils.push(dot); headGroup.add(ec); return;
+        }
+        const eGeo = new THREE.SphereGeometry(0.60, 40, 30); eGeo.scale(rx, rY, 0.38);
+        const eM = new THREE.Mesh(eGeo, scleraM);
+        eM.castShadow = true; eM.receiveShadow = true; eM.userData.zone = 'eyes';
+        interactMeshes.push(eM); ec.add(eM);
+        const pGeo = new THREE.SphereGeometry(0.30, 32, 24); pGeo.scale(pScale[0], pScale[1], 0.25);
+        const pM = new THREE.Mesh(pGeo, pupilM);
+        pM.position.set(0, 0, 0.19); pM.userData.zone = 'eyes';
+        interactMeshes.push(pM); ec.add(pM);
+        const g1 = new THREE.Mesh(new THREE.SphereGeometry(0.048, 12, 12), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+        g1.scale.set(0.9, 1.3, 0.4); g1.position.set(0.07, 0.09, 0.075); pM.add(g1);
+        eyeContainers.push({ group: ec, side: Math.sign(x) || 1 }); pupils.push(pM); headGroup.add(ec);
+      }
+
+      if (cfg.eyes === 'almond') {
+        addEye(-0.76, 0.05, 1.40, -0.25, 1.08, 0.66, scleraWhiteMat, pupilDarkMat, [0.70, 1.15]);
+        addEye(0.76, 0.05, 1.40, 0.25, 1.08, 0.66, scleraWhiteMat, pupilDarkMat, [0.70, 1.15]);
+      } else if (cfg.eyes === 'threeOrange') {
+        addEye(-0.98, 0.06, 1.24, -0.44, 0.78, 0.78, scleraWhiteMat, pupilOrangeMat, [1.15, 1.15]);
+        addEye(0, 0.08, 1.48, 0, 0.78, 0.78, scleraWhiteMat, pupilOrangeMat, [1.15, 1.15]);
+        addEye(0.98, 0.06, 1.24, 0.44, 0.78, 0.78, scleraWhiteMat, pupilOrangeMat, [1.15, 1.15]);
+      } else if (cfg.eyes === 'catYellow') {
+        addEye(-0.76, 0.08, 1.40, -0.26, 1.05, 0.65, scleraYellowMat, pupilDarkMat, [0.28, 1.25]);
+        addEye(0.76, 0.08, 1.40, 0.26, 1.05, 0.65, scleraYellowMat, pupilDarkMat, [0.28, 1.25]);
+      } else if (cfg.eyes === 'roundSpiral') {
+        addEye(-0.68, 0.24, 1.42, -0.22, 0.92, 0.92, scleraWhiteMat, pupilSpiralMat, [1.05, 1.05]);
+        addEye(0.68, 0.24, 1.42, 0.22, 0.92, 0.92, scleraWhiteMat, pupilSpiralMat, [1.05, 1.05]);
+      } else if (cfg.eyes === 'dots') {
+        addEye(-0.62, 0.16, 1.54, 0, 1, 1, null, null, null, true);
+        addEye(0.62, 0.16, 1.54, 0, 1, 1, null, null, null, true);
+      } else if (cfg.eyes === 'bullseye') {
+        addEye(-0.74, 0.24, 1.38, -0.24, 0.76, 0.76, scleraWhiteMat, pupilSpiralMat, [0.85, 0.85]);
+        addEye(0.74, 0.24, 1.38, 0.24, 0.76, 0.76, scleraWhiteMat, pupilSpiralMat, [0.85, 0.85]);
+      }
+
+      if (cfg.catNose) {
+        const cn = new THREE.Mesh(new THREE.SphereGeometry(0.12, 18, 14), noseCatMat);
+        cn.scale.set(1.3, 0.85, 0.6); cn.position.set(0, -0.28, 1.58); headGroup.add(cn);
+      }
+
+      let mouthGeo = null, mouthBase = null, mouthGroup = new THREE.Group();
+      headGroup.add(mouthGroup);
+
+      if (cfg.mouth === 'skeptical') {
+        const ml = new THREE.CatmullRomCurve3([new THREE.Vector3(-0.22, 0, 0), new THREE.Vector3(0.22, 0, 0)]);
+        mouthGeo = new THREE.TubeGeometry(ml, 26, 0.032, 10, false);
+        mouthBase = new Float32Array(mouthGeo.attributes.position.array);
+        const mm = new THREE.Mesh(mouthGeo, darkMat); mm.position.set(0, -0.64, 1.52); mouthGroup.add(mm);
+      } else if (cfg.mouth === 'buckteeth') {
+        const muz = new THREE.Mesh(new THREE.SphereGeometry(0.42, 26, 20), whiteTeethMat);
+        muz.scale.set(1.15, 0.90, 0.50); muz.position.set(0, -0.46, 1.46); mouthGroup.add(muz);
+        const nos = new THREE.Mesh(new THREE.SphereGeometry(0.11, 16, 14), darkMat);
+        nos.scale.set(1.2, 0.9, 0.7); nos.position.set(0, -0.35, 1.66); mouthGroup.add(nos);
+        [-0.085, 0.085].forEach((tx) => {
+          const tooth = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.17, 0.08), whiteTeethMat);
+          tooth.position.set(tx, -0.84, 1.54); mouthGroup.add(tooth);
+        });
+      } else if (cfg.mouth === 'zigzag') {
+        mouthGroup.position.set(0, -0.56, 1.38);
+        const darkArc = new THREE.TubeGeometry(new THREE.CatmullRomCurve3([
+          new THREE.Vector3(-1.05, 0.12, -0.22), new THREE.Vector3(0, -0.36, 0.22), new THREE.Vector3(1.05, 0.12, -0.22)
+        ]), 28, 0.24, 12, false);
+        mouthGroup.add(new THREE.Mesh(darkArc, darkMat));
+        for (let t = -3; t <= 3; t++) {
+          const u = t / 3;
+          const tt = new THREE.Mesh(new THREE.ConeGeometry(0.13, 0.24, 8), whiteTeethMat);
+          tt.position.set(u * 0.85, -0.18 + Math.abs(u) * 0.26, 0.22 - Math.abs(u) * 0.25); tt.rotation.z = Math.PI; mouthGroup.add(tt);
+          const tb = new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.22, 8), whiteTeethMat);
+          tb.position.set(u * 0.80 + 0.08, -0.38 + Math.abs(u) * 0.25, 0.22 - Math.abs(u) * 0.25); mouthGroup.add(tb);
+        }
+      } else if (cfg.mouth === 'bigSmile') {
+        const sc = new THREE.CatmullRomCurve3([
+          new THREE.Vector3(-1.28, 0.12, 1.05), new THREE.Vector3(-0.72, -0.55, 1.48),
+          new THREE.Vector3(0, -0.78, 1.58), new THREE.Vector3(0.72, -0.55, 1.48), new THREE.Vector3(1.28, 0.12, 1.05)
+        ]);
+        mouthGroup.add(new THREE.Mesh(new THREE.TubeGeometry(sc, 32, 0.055, 10, false), darkMat));
+      } else if (cfg.mouth === 'boxTeeth') {
+        mouthGroup.position.set(0, -0.58, 1.50);
+        mouthGroup.add(new THREE.Mesh(new THREE.BoxGeometry(1.36, 0.56, 0.16), darkMat));
+        for (let row = -1; row <= 1; row += 2) {
+          for (let col = -2.5; col <= 2.5; col += 1) {
+            const th = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.22, 0.14), whiteTeethMat);
+            th.position.set(col * 0.21, row * 0.125, 0.04); mouthGroup.add(th);
+          }
+        }
+      }
+
+      return {
+        cfg, root, bodyGroup, headGroup, leftArm, rightArm, leftLeg, rightLeg, tailGroup,
+        mouthGeo, mouthBase, mouthGroup, eyeContainers, pupils, deformParts, geoPoints,
+        furMeshes, interactMeshes, baseMat
+      };
+    }
+
+    // =====================================================
+    // 5. LOS 7 PERSONAJES CON FONDOS CONTRASTANTES
+    // =====================================================
+    const characters = [
+      buildCharacter({ id: 'conito', name: 'Conito', color: '#f5cd22', ears: 'cone', eyes: 'almond', mouth: 'skeptical', bg: 'radial-gradient(circle at 50% 42%, #dcd6eb 0%, #7b7299 100%)' }),
+      buildCharacter({ id: 'bigotes', name: 'Bigotes Gris', color: '#a6a6a2', ears: 'roundTall', eyes: 'almond', mouth: 'buckteeth', whiskers: true, slim: true, headW: 1.08, headH: 0.96, bg: 'radial-gradient(circle at 50% 42%, #fae6d4 0%, #c28d68 100%)' }),
+      buildCharacter({ id: 'triclops', name: 'Triclops Azul', color: '#2277d6', ears: 'catPointy', eyes: 'threeOrange', mouth: 'skeptical', pawHands: true, hasTail: true, headW: 1.18, bg: 'radial-gradient(circle at 50% 42%, #fde5d4 0%, #d4896a 100%)' }),
+      buildCharacter({ id: 'sombra', name: 'Gato Sombra', color: '#75777a', ears: 'catPointy', eyes: 'catYellow', mouth: 'skeptical', cheekTufts: true, whiskers: true, catNose: true, pawHands: true, slim: true, bg: 'radial-gradient(circle at 50% 42%, #fcf0d8 0%, #c9a775 100%)' }),
+      buildCharacter({ id: 'denton', name: 'Dentón Azul', color: '#1b81e3', ears: 'asymHorns', eyes: 'roundSpiral', mouth: 'zigzag', headW: 1.06, headH: 0.98, bg: 'radial-gradient(circle at 50% 42%, #faebd0 0%, #c79850 100%)' }),
+      buildCharacter({ id: 'sonrisas', name: 'Sonrisas Amarillo', color: '#f6d635', ears: 'roundTall', eyes: 'dots', mouth: 'bigSmile', pawHands: true, slim: true, headW: 1.08, headH: 0.98, bg: 'radial-gradient(circle at 50% 42%, #d5e6ed 0%, #4e788d 100%)' }),
+      buildCharacter({ id: 'ciervo', name: 'Ciervo Blanco', color: '#e6e4e0', ears: 'antlers', eyes: 'bullseye', mouth: 'boxTeeth', pawHands: true, headW: 1.10, headH: 0.96, bg: 'radial-gradient(circle at 50% 42%, #d4e4dc 0%, #527064 100%)' })
+    ];
+
+    let activeIndex = 0, showMesh = false;
+    function getActive() { return characters[activeIndex]; }
+    function applyMeshMode(c) {
+      c.baseMat.wireframe = showMesh;
+      c.furMeshes.forEach((m) => (m.visible = !showMesh));
+      c.geoPoints.forEach((p) => (p.visible = showMesh));
+    }
+    function switchChar(d) {
+      activeIndex = (activeIndex + d + characters.length) % characters.length;
+      characters.forEach((c, i) => (c.root.visible = i === activeIndex));
+      const ch = getActive();
+      charNameLabel.textContent = ch.cfg.name;
+      charCountLabel.textContent = `${activeIndex + 1}/${characters.length}`;
+      document.body.style.background = ch.cfg.bg;
+      applyMeshMode(ch);
+      bounceVelocity = -0.14; squishEnergy = 1.0;
+      sound.trigger(ch.cfg.id, 'arm');
+    }
+    characters.forEach((c, i) => (c.root.visible = i === 0));
+
+    document.getElementById('prev-char').addEventListener('click', (e) => { e.stopPropagation(); switchChar(-1); });
+    document.getElementById('next-char').addEventListener('click', (e) => { e.stopPropagation(); switchChar(1); });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft') switchChar(-1);
+      if (e.key === 'ArrowRight') switchChar(1);
+    });
+
+    // =====================================================
+    // 6. INTERACCIÓN TÁCTIL (IPHONE) Y RATÓN (PC)
+    // =====================================================
+    const raycaster = new THREE.Raycaster();
+    const pointerNDC = new THREE.Vector2(99, 99);
+    let tMX = 0, tMY = 0, mX = 0, mY = 0, pMX = 0, pMY = 0;
+    let squishEnergy = 0, bounceVelocity = 0, bounceScale = 0, currentZone = 'none';
+    let petHappy = 0, eyeShy = 0, tickleBelly = 0, tickleLF = 0, tickleRF = 0, waveL = 0, waveR = 0, surprise = 0;
+    let blinkTimer = 2.4, blinkAmt = 0, sacTimer = 1.5, sacX = 0, sacY = 0;
+
+    function handlePointerInteract(clientX, clientY) {
+      tMX = (clientX / window.innerWidth - 0.5) * 2;
+      tMY = -(clientY / window.innerHeight - 0.5) * 2;
+      pointerNDC.set(tMX, tMY);
+      const speed = Math.hypot(tMX - pMX, tMY - pMY);
+      squishEnergy = Math.min(squishEnergy + speed * 0.42, 1.5);
+
+      const ch = getActive();
+      raycaster.setFromCamera(pointerNDC, camera);
+      const hits = raycaster.intersectObjects(ch.interactMeshes, false);
+
+      if (hits.length > 0) {
+        currentZone = hits[0].object.userData.zone;
+        if (currentZone === 'face' || currentZone === 'hat') { petHappy = Math.min(petHappy + 0.09 + speed * 1.5, 1); sound.trigger(ch.cfg.id, 'pet'); }
+        else if (currentZone === 'eyes') { eyeShy = Math.min(eyeShy + 0.28, 1); if (speed > 0.02) blinkAmt = 1; sound.trigger(ch.cfg.id, 'eyes'); }
+        else if (currentZone === 'belly') { tickleBelly = Math.min(tickleBelly + 0.14 + speed * 1.9, 1); sound.trigger(ch.cfg.id, 'belly'); }
+        else if (currentZone === 'leftFoot') { tickleLF = Math.min(tickleLF + 0.2 + speed * 2, 1); sound.trigger(ch.cfg.id, 'foot'); }
+        else if (currentZone === 'rightFoot') { tickleRF = Math.min(tickleRF + 0.2 + speed * 2, 1); sound.trigger(ch.cfg.id, 'foot'); }
+        else if (currentZone === 'leftArm') { waveL = Math.min(waveL + 0.24, 1); sound.trigger(ch.cfg.id, 'arm'); }
+        else if (currentZone === 'rightArm') { waveR = Math.min(waveR + 0.24, 1); sound.trigger(ch.cfg.id, 'arm'); }
+      } else currentZone = 'none';
+      pMX = tMX; pMY = tMY;
+    }
+
+    // Funciona con ratón en PC y deslizando el dedo en iPhone/iPad
+    window.addEventListener('pointermove', (e) => handlePointerInteract(e.clientX, e.clientY));
+
+    canvas.addEventListener('pointerdown', (e) => {
+      sound.unlock();
+      handlePointerInteract(e.clientX, e.clientY);
+      squishEnergy = 1.85; bounceVelocity = -0.20; surprise = 1.0; blinkAmt = 0.75;
+      sound.trigger(getActive().cfg.id, 'click');
+    });
+
+    const toggleBtn = document.getElementById('mesh-toggle');
+    toggleBtn.addEventListener('click', (e) => {
+      e.stopPropagation(); showMesh = !showMesh; applyMeshMode(getActive());
+      toggleBtn.classList.toggle('active', showMesh);
+      toggleBtn.textContent = showMesh ? 'Ver Peluche' : 'Malla 3D';
+    });
+
+    window.addEventListener('resize', updateCameraViewport);
+
+    const clock = new THREE.Clock();
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.05), t = clock.elapsedTime;
+      furTime.value = t;
+      mX += (tMX - mX) * 0.09; mY += (tMY - mY) * 0.09; squishEnergy *= 0.94;
+
+      if (currentZone !== 'face' && currentZone !== 'hat') petHappy *= 0.96;
+      if (currentZone !== 'eyes') eyeShy *= 0.92;
+      if (currentZone !== 'belly') tickleBelly *= 0.93;
+      if (currentZone !== 'leftFoot') tickleLF *= 0.92;
+      if (currentZone !== 'rightFoot') tickleRF *= 0.92;
+      if (currentZone !== 'leftArm') waveL *= 0.93;
+      if (currentZone !== 'rightArm') waveR *= 0.93;
+      surprise *= 0.91;
+
+      const footT = Math.max(tickleLF, tickleRF);
+      if (surprise > 0.35) moodLabel.textContent = '¡Boing!';
+      else if (footT > 0.35) moodLabel.textContent = '¡Cosquillas pie!';
+      else if (eyeShy > 0.35) moodLabel.textContent = '¡Mis ojos!';
+      else if (tickleBelly > 0.35) moodLabel.textContent = '¡Cosquillas!';
+      else if (petHappy > 0.35) moodLabel.textContent = 'A gusto ♥';
+      else if (waveL > 0.35 || waveR > 0.35) moodLabel.textContent = '¡Hola!';
+      else moodLabel.textContent = 'Curioso';
+
+      blinkTimer -= dt;
+      if (blinkTimer <= 0) { blinkAmt = 1.0; blinkTimer = 2.2 + Math.random() * 3.4; }
+      blinkAmt *= 0.77;
+      sacTimer -= dt;
+      if (sacTimer <= 0) { sacX = (Math.random() - 0.5) * 0.04; sacY = (Math.random() - 0.5) * 0.025; sacTimer = 0.7 + Math.random() * 1.8; }
+
+      const sf = -bounceScale * 0.17;
+      bounceVelocity = (bounceVelocity + sf) * 0.84;
+      bounceScale += bounceVelocity;
+
+      const ch = getActive();
+      ch.root.scale.set(1 - bounceScale * 0.45, 1 + bounceScale * 0.55, 1 - bounceScale * 0.45);
+      ch.root.position.y = -0.32 + bounceScale * 0.75 + Math.sin(t * 2.1) * 0.035 + footT * 0.12;
+
+      const amp = 0.024 + squishEnergy * 0.048 + (tickleBelly + footT) * 0.04;
+      for (const p of ch.deformParts) {
+        for (let i = 0; i < p.pos.count; i++) {
+          const ox = p.base[i * 3], oy = p.base[i * 3 + 1], oz = p.base[i * 3 + 2];
+          const w = Math.sin(ox * 1.6 + t * 2.4 + mX * 2) * Math.cos(oy * 1.5 + t * 2.0 + mY * 2) * Math.sin(oz * 1.6 + t * 1.8);
+          const d = 1 + amp * p.str * w;
+          if (p.isCone) {
+            const hf = Math.max(0, (oy + 1.35) / 2.7);
+            p.pos.setXYZ(i, ox * d + (-mX * 0.25 + Math.sin(t * 6) * petHappy * 0.05) * hf * hf, oy * d, oz * d + (mY * 0.16 - footT * 0.2) * hf * hf);
+          } else p.pos.setXYZ(i, ox * d, oy * d, oz * d);
+        }
+        p.pos.needsUpdate = true;
+      }
+
+      const happyMix = Math.min(1, petHappy + footT * 0.85), wiggleMix = Math.min(1, tickleBelly + footT * 0.7);
+      if (ch.mouthGeo) {
+        const mPos = ch.mouthGeo.attributes.position;
+        for (let i = 0; i < mPos.count; i++) {
+          const ox = ch.mouthBase[i * 3], oy = ch.mouthBase[i * 3 + 1], oz = ch.mouthBase[i * 3 + 2];
+          const u = THREE.MathUtils.clamp((ox + 0.22) / 0.44, 0, 1);
+          const ySk = (1 - Math.abs(u * 2 - 1)) * 0.15 - 0.06 + (u - 0.5) * 0.03;
+          const ySm = (Math.pow(u * 2 - 1, 2) - 0.55) * 0.18;
+          const yWg = Math.sin(u * Math.PI * 3 + t * 18) * 0.045;
+          let ty = THREE.MathUtils.lerp(THREE.MathUtils.lerp(ySk, ySm, happyMix), yWg, wiggleMix * 0.75);
+          const ang = u * Math.PI * 2, fx = THREE.MathUtils.lerp(ox, Math.sin(ang) * 0.085, surprise);
+          mPos.setXYZ(i, fx, THREE.MathUtils.lerp(ty, -Math.cos(ang) * 0.105, surprise) + oy, oz - fx * fx * 0.35);
+        }
+        mPos.needsUpdate = true;
+      } else {
+        ch.mouthGroup.scale.y = 1 + surprise * 0.35 + Math.abs(Math.sin(t * 16)) * wiggleMix * 0.25;
+        ch.mouthGroup.rotation.z = Math.sin(t * 5) * happyMix * 0.06;
+      }
+
+      const tw = Math.sin(t * 19) * (tickleBelly + footT * 0.7) * 0.13;
+      ch.root.rotation.y = mX * 0.26 + tw * 0.55;
+      ch.root.rotation.x = -footT * 0.16;
+      ch.headGroup.rotation.y = mX * 0.22 + tw;
+      ch.headGroup.rotation.x = -mY * 0.22 - petHappy * 0.12 + eyeShy * 0.1 + footT * 0.08;
+      ch.headGroup.rotation.z = -mX * 0.08 + Math.sin(t * 3.1) * petHappy * 0.09;
+
+      if (ch.tailGroup) {
+        const ws = 3.5 + happyMix * 9 + wiggleMix * 10, wa = 0.15 + happyMix * 0.45 + wiggleMix * 0.4;
+        ch.tailGroup.rotation.y = Math.sin(t * ws) * wa;
+        ch.tailGroup.rotation.z = Math.cos(t * ws * 0.7) * wa * 0.5;
+      }
+
+      const shyH = eyeShy * 1.15 + petHappy * 0.35, tArms = Math.sin(t * 20) * (tickleBelly + footT) * 0.38;
+      ch.leftArm.rotation.z = -0.42 - Math.sin(t * 2.1) * 0.04 + bounceScale * 0.6 - shyH - (Math.sin(t * 12) * waveL * 0.45 + waveL * 1.25) - tArms;
+      ch.rightArm.rotation.z = 0.42 + Math.sin(t * 2.1) * 0.04 - bounceScale * 0.6 + shyH + (Math.sin(t * 12) * waveR * 0.45 + waveR * 1.25) + tArms;
+
+      ch.leftLeg.rotation.x = -tickleLF * (0.55 + Math.sin(t * 22) * 0.18); ch.leftLeg.rotation.z = -tickleLF * 0.18;
+      ch.rightLeg.rotation.x = -tickleRF * (0.55 + Math.sin(t * 22) * 0.18); ch.rightLeg.rotation.z = tickleRF * 0.18;
+
+      const eyeY = Math.max(0.07, 1.0 - blinkAmt * 0.92 - petHappy * 0.42 - eyeShy * 0.5 - footT * 0.32 + surprise * 0.18);
+      for (const ec of ch.eyeContainers) {
+        ec.group.scale.y = eyeY;
+        ec.group.rotation.z = ec.side * (-(petHappy + footT * 0.5) * 0.12 + eyeShy * 0.14);
+      }
+      for (const pu of ch.pupils) {
+        const jx = Math.sin(t * 16) * (tickleBelly + footT) * 0.04;
+        pu.position.x = (ch.cfg.eyes === 'dots' ? 0 : mX * 0.14) + sacX + jx;
+        pu.position.y = (ch.cfg.eyes === 'dots' ? 0 : mY * 0.08) + sacY + petHappy * 0.025;
+      }
+      renderer.render(scene, camera);
+    }
+    animate();
+  </script>
+</body>
+</html>
